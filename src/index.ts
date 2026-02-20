@@ -5,11 +5,27 @@
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import type { CreateExpenseRequest, ApproveRejectRequest } from './types';
+import type { CreateExpenseRequest, ApproveRejectRequest, Role } from './types';
 import { users, expenses, generateExpenseId } from './data';
 
 const app = new Hono();
 const PORT = 8080;
+
+function getApprovalFlow(amount: number): Array<{ role: Role; approverId: string }> {
+  if (amount < 100000) {
+    return [{ role: 'manager', approverId: 'manager-001' }];
+  }
+  if (amount < 500000) {
+    return [
+      { role: 'manager', approverId: 'manager-001' },
+      { role: 'director', approverId: 'director-001' },
+    ];
+  }
+  return [
+    { role: 'manager', approverId: 'manager-001' },
+    { role: 'executive', approverId: 'executive-001' },
+  ];
+}
 
 // CORS設定
 app.use('*', cors());
@@ -54,6 +70,7 @@ app.get('/api/v1/users/:id', (c) => {
 app.post('/api/v1/expenses', async (c) => {
   const body = await c.req.json<CreateExpenseRequest>();
   const { userId, amount, category, description } = body;
+  const flow = getApprovalFlow(amount);
 
   const expense = {
     id: generateExpenseId(),
@@ -62,6 +79,10 @@ app.post('/api/v1/expenses', async (c) => {
     category,
     description,
     status: 'pending' as const,
+    currentStage: 1,
+    totalStages: flow.length,
+    nextApproverRole: flow[0]?.role ?? null,
+    nextApproverId: flow[0]?.approverId ?? null,
     approverId: null,
     approvedAt: null,
     createdAt: new Date().toISOString(),
@@ -105,17 +126,35 @@ app.post('/api/v1/expenses/:id/approve', async (c) => {
     return c.json({ error: 'Expense not found' }, 404);
   }
 
-  if (expense.status !== 'pending') {
+  if (expense.status !== 'pending' && expense.status !== 'pending_second_approval') {
     return c.json({ error: 'Expense is not pending' }, 400);
   }
 
-  // 承認完了
-  expense.status = 'approved';
-  expense.approverId = approverId || 'manager-001';
-  expense.approvedAt = new Date().toISOString();
-  expense.updatedAt = new Date().toISOString();
+  const flow = getApprovalFlow(expense.amount);
+  const stageIndex = expense.currentStage - 1;
+  const currentStep = flow[stageIndex];
 
-  console.log(`✅ 承認完了: ${expense.id} (${expense.amount}円)`);
+  if (!currentStep) {
+    return c.json({ error: 'Expense is not pending' }, 400);
+  }
+
+  const approvedBy = approverId || currentStep.approverId;
+  const isFinalStage = expense.currentStage >= expense.totalStages;
+  expense.approverId = approvedBy;
+  expense.updatedAt = new Date().toISOString();
+  if (isFinalStage) {
+    expense.status = 'approved';
+    expense.approvedAt = new Date().toISOString();
+    expense.nextApproverRole = null;
+    expense.nextApproverId = null;
+  } else {
+    expense.currentStage += 1;
+    expense.status = 'pending_second_approval';
+    expense.nextApproverRole = flow[expense.currentStage - 1]?.role ?? null;
+    expense.nextApproverId = flow[expense.currentStage - 1]?.approverId ?? null;
+  }
+
+  console.log(`✅ 承認処理: ${expense.id} (${expense.amount}円) stage ${expense.currentStage}/${expense.totalStages}`);
   return c.json(expense);
 });
 
@@ -131,12 +170,14 @@ app.post('/api/v1/expenses/:id/reject', async (c) => {
     return c.json({ error: 'Expense not found' }, 404);
   }
 
-  if (expense.status !== 'pending') {
-    return c.json({ error: 'Expense is not pending' }, 400);
+  if (expense.status !== 'pending' && expense.status !== 'pending_second_approval') {
+    return c.json({ error: 'Expense is not approvable' }, 400);
   }
 
   expense.status = 'rejected';
   expense.approverId = approverId || 'manager-001';
+  expense.nextApproverRole = null;
+  expense.nextApproverId = null;
   expense.updatedAt = new Date().toISOString();
 
   console.log(`❌ 却下: ${expense.id} (${expense.amount}円)`);
