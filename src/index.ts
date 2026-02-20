@@ -5,11 +5,26 @@
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import type { CreateExpenseRequest, ApproveRejectRequest } from './types';
+import type { CreateExpenseRequest, ApproveRejectRequest, Status } from './types';
 import { users, expenses, generateExpenseId } from './data';
 
 const app = new Hono();
 const PORT = 8080;
+const DEFAULT_APPROVER_BY_ROLE: Record<'manager' | 'director' | 'executive', string> = {
+  manager: 'manager-001',
+  director: 'director-001',
+  executive: 'executive-001',
+};
+
+function getApprovalFlow(amount: number): Array<'manager' | 'director' | 'executive'> {
+  if (amount >= 500000) return ['manager', 'executive'];
+  if (amount >= 100000) return ['manager', 'director'];
+  return ['manager'];
+}
+
+function getPendingStatus(role: 'manager' | 'director' | 'executive'): Status {
+  return `pending_${role}` as Status;
+}
 
 // CORS設定
 app.use('*', cors());
@@ -54,6 +69,7 @@ app.get('/api/v1/users/:id', (c) => {
 app.post('/api/v1/expenses', async (c) => {
   const body = await c.req.json<CreateExpenseRequest>();
   const { userId, amount, category, description } = body;
+  const approvalFlow = getApprovalFlow(amount);
 
   const expense = {
     id: generateExpenseId(),
@@ -61,7 +77,11 @@ app.post('/api/v1/expenses', async (c) => {
     amount,
     category,
     description,
-    status: 'pending' as const,
+    status: getPendingStatus(approvalFlow[0]),
+    approvalStep: 0,
+    requiredApprovalSteps: approvalFlow.length,
+    currentApproverRole: approvalFlow[0],
+    nextApproverRole: approvalFlow[0],
     approverId: null,
     approvedAt: null,
     createdAt: new Date().toISOString(),
@@ -105,17 +125,40 @@ app.post('/api/v1/expenses/:id/approve', async (c) => {
     return c.json({ error: 'Expense not found' }, 404);
   }
 
-  if (expense.status !== 'pending') {
-    return c.json({ error: 'Expense is not pending' }, 400);
+  if (expense.status === 'approved' || expense.status === 'rejected') {
+    return c.json({ error: `Expense is already ${expense.status}` }, 400);
   }
 
-  // 承認完了
-  expense.status = 'approved';
-  expense.approverId = approverId || 'manager-001';
-  expense.approvedAt = new Date().toISOString();
+  const approvalFlow = getApprovalFlow(expense.amount);
+  const currentRole = approvalFlow[expense.approvalStep];
+
+  if (!currentRole) {
+    return c.json({ error: 'Approval flow is invalid' }, 400);
+  }
+
+  const actualApproverId = approverId || DEFAULT_APPROVER_BY_ROLE[currentRole];
+  const approver = users[actualApproverId];
+  if (!approver || approver.role !== currentRole) {
+    return c.json({ error: `Approver must have role: ${currentRole}` }, 400);
+  }
+
+  expense.approverId = actualApproverId;
+  expense.approvalStep += 1;
+  const nextRole = approvalFlow[expense.approvalStep];
+
+  if (nextRole) {
+    expense.status = getPendingStatus(nextRole);
+    expense.currentApproverRole = nextRole;
+    expense.nextApproverRole = nextRole;
+  } else {
+    expense.status = 'approved';
+    expense.currentApproverRole = null;
+    expense.nextApproverRole = null;
+    expense.approvedAt = new Date().toISOString();
+  }
   expense.updatedAt = new Date().toISOString();
 
-  console.log(`✅ 承認完了: ${expense.id} (${expense.amount}円)`);
+  console.log(`✅ 承認処理: ${expense.id} (${expense.approvalStep}/${expense.requiredApprovalSteps})`);
   return c.json(expense);
 });
 
@@ -131,12 +174,17 @@ app.post('/api/v1/expenses/:id/reject', async (c) => {
     return c.json({ error: 'Expense not found' }, 404);
   }
 
-  if (expense.status !== 'pending') {
-    return c.json({ error: 'Expense is not pending' }, 400);
+  if (expense.status === 'approved' || expense.status === 'rejected') {
+    return c.json({ error: `Expense is already ${expense.status}` }, 400);
   }
 
+  const approvalFlow = getApprovalFlow(expense.amount);
+  const currentRole = approvalFlow[expense.approvalStep];
+  const actualApproverId = approverId || (currentRole ? DEFAULT_APPROVER_BY_ROLE[currentRole] : 'manager-001');
   expense.status = 'rejected';
-  expense.approverId = approverId || 'manager-001';
+  expense.currentApproverRole = null;
+  expense.nextApproverRole = null;
+  expense.approverId = actualApproverId;
   expense.updatedAt = new Date().toISOString();
 
   console.log(`❌ 却下: ${expense.id} (${expense.amount}円)`);
